@@ -1,0 +1,28 @@
+Source: /Library/Logs/DiagnosticReports/syspolicyd_2026-08-05-131743_ZachBook.cpu_resource.diag
+Host:   ZachBook — Apple M5, macOS 26.5.1 (25F80), arm64e
+Event:  cpu usage — "90 seconds cpu time over 144 seconds (62% cpu average),
+        exceeding limit of 50% cpu over 180 seconds"
+
+This is syspolicyd's own kernel-sampled backtrace while it blew its CPU budget
+during a large Rust build. It spends its time classifying a code path via
+DiskRep::bestGuess, which asks CoreFoundation whether the path "might be a
+bundle" — and CoreFoundation answers by enumerating the ENTIRE enclosing
+directory (readdir/getdirentries64). The build's target/debug/deps held
+224,460 files, so each assessment walked ~224k entries.
+
+Hot stack (leaf at bottom); the counts are samples:
+
+  16  _dispatch_client_callout                       (libdispatch)
+  16  ??? (syspolicyd)                                # assessment dispatch
+  16  ??? (syspolicyd)
+  16  ??? (syspolicyd)
+  16  SecStaticCodeCreateWithPath          + 112      (Security + 2172584)
+  16  Security::CodeSigning::DiskRep::bestGuess(char const*, DiskRep::Context const*) + 276  (Security + 2313840)
+  12    _CFBundleCreate                    + 376      (CoreFoundation + 1084408)
+  12      _CFBundleGetBundleVersionForURL  + 420      (CoreFoundation + 92272)
+  12        _CFIterateDirectory            + 816      (CoreFoundation + 95240)
+  12          readdir                      + 40       (libsystem_c + 334024)
+  12            __getdirentries64          + 8        (libsystem_kernel + 10692)
+
+Note: open file descriptors were 0 throughout — this is a CPU/algorithmic cost,
+NOT the file-descriptor exhaustion (EMFILE) failure mode of openai/codex#25882.
