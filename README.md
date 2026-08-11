@@ -56,9 +56,15 @@ Above a ~100 ms fixed floor, the cost is linear in N: each doubling of the direc
 
 Plain `exec` of a freshly-compiled, **non-quarantined** local binary did *not* trigger a synchronous first-exec assessment in testing (exec time stayed ~2.5 ms regardless of N). The O(N) cost is in the **assessment itself**; `repro.sh` uses `spctl --assess` as a deterministic trigger. In production the trigger is the kernel's first-exec provenance check (`AppleSystemPolicy`) for binaries carrying `com.apple.provenance` — which every cargo build artifact does — so a build re-execs thousands of freshly-linked binaries out of a giant `deps/`, each paying the O(N) walk.
 
-## Impact
+## Impact — how a per-call cost becomes a system-wide wedge
 
-Any workflow that assesses executables living in a large flat directory: Rust `target/**/deps`, monorepo build output trees, large `node_modules/.bin`. The bigger the directory, the slower **every** assessment in it — and once `syspolicyd` saturates a core, the stall is system-wide (app launches, and in the worst case shutdown).
+A single slow assessment is merely annoying. The failure mode is what happens **at volume**: every first-exec of a freshly-linked binary out of the directory pays the full O(N) walk, and a real build first-execs *thousands* of them.
+
+- At **N ≈ 224,000** (a real bloated `target/debug/deps`) a single assessment costs **~0.85 s** and **>1 s of `syspolicyd` CPU** (see [RESULTS.md](RESULTS.md)).
+- A build firing thousands of those keeps `syspolicyd` pegged for **minutes**. In the captured production incident it burned **90 s of CPU over 144 s**, exceeding its **50% / 180 s** budget ([evidence/](evidence/syspolicyd-bestGuess-stack.txt)).
+- While `syspolicyd` is saturated, **every** code assessment on the machine queues behind it: **app launches freeze system-wide**, and shutdown can stall (macOS execs binaries during shutdown, which then block on the wedged daemon — a hang at the gray screen).
+
+Affected workflows: Rust `target/**/deps`, monorepo build-output trees, large `node_modules/.bin` — anything that assembles many executables in one flat directory and execs out of it. **Open file descriptors stay at 0 throughout** — this is a CPU/algorithmic cost, not the FD-exhaustion mode.
 
 ## Suggested fix
 
