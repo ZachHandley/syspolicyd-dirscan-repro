@@ -24,6 +24,19 @@ SecStaticCodeCreateWithPath
 
 `bestGuess` lives in Apple's open-source `Security` framework (`OSX/libsecurity_codesigning/lib/diskrep.cpp`). For a loose executable that is **not** inside a bundle, CoreFoundation still enumerates every sibling in the directory before concluding "not a bundle." That enumeration is **O(number of entries in the directory)** — and it runs on every assessment.
 
+## It doesn't just slow `spctl` — it gates every process launch (kernel-confirmed)
+
+A system-wide kernel stackshot taken during a build storm shows the kernel's `AppleSystemPolicy` MACF exec hook holding **every** launch in `waitForEvaluation(syspolicyd_evaluation)` until syspolicyd replies — and syspolicyd's reply *is* the O(N) `bestGuess → readdir` walk, descending into an APFS directory read-write lock:
+
+```
+kernel:     AppleSystemPolicy::procNotifyExecComplete
+              → waitForEvaluation(syspolicyd_evaluation)      <- every exec blocks here
+syspolicyd: SecStaticCodeCreateWithPath → bestGuess → _CFIterateDirectory
+              → readdir → getdirentries64 → apfs_vnop_readdir → IORWLockWrite
+```
+
+So a burst of launches out of one large directory **serializes process creation system-wide** — **20 execs were blocked in a single 5-second sample**. This is why freshly-linked binaries hang in `_dyld_start` pre-main, app launches freeze machine-wide, and shutdown can stall. Full stackshot: [`evidence/launch-gate-stackshot.txt`](evidence/launch-gate-stackshot.txt).
+
 ## Production evidence
 
 From `syspolicyd`'s own `cpu_resource.diag` (macOS 26.5.1) captured during a large Rust build — full trace in [`evidence/syspolicyd-bestGuess-stack.txt`](evidence/syspolicyd-bestGuess-stack.txt):
